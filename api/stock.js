@@ -16,21 +16,27 @@ module.exports = async function handler(req, res) {
 
   try {
     const pool = await sql.connect(config);
-    const sucursales = await pool.request().query(`
-      SELECT TOP 50 *
-      FROM centum_bi.ArticulosSucursales_VIEW
-    `);
-    const secciones = await pool.request().query(`
-      SELECT DISTINCT SucursalFisicaID, SeccionSucursalID, EstadoStockID
-      FROM centum_bi.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW
-      ORDER BY SucursalFisicaID, SeccionSucursalID
+    const result = await pool.request().query(`
+      SELECT
+        a.ArticuloID,
+        a.CodigoArticulo,
+        a.NombreArticulo,
+        e.SucursalFisicaID,
+        e.SeccionSucursalID,
+        e.EstadoStockID,
+        e.Existencias,
+        e.ExistenciasSegundoControlStock
+      FROM centum_bi.Articulos_VIEW a
+      LEFT JOIN centum_bi.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW e
+        ON e.ArticuloID = a.ArticuloID
+      WHERE a.CodigoArticulo = 'ART-L-11035'
     `);
     await pool.close();
-    return res.status(200).json({
-      ok: true,
-      sucursales: sucursales.recordset,
-      combinacionesStock: secciones.recordset
-    });
+    return res.status(200).json({ ok: true, resultado: result.recordset });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+};
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
