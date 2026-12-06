@@ -1,0 +1,8 @@
+{
+  "name": "app-lustrol",
+  "private": true,
+  "dependencies": {
+    "mssql": "^11.0.1",
+    "pg": "^8.13.1"
+  }
+}
