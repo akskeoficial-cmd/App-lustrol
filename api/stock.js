@@ -17,12 +17,11 @@ module.exports = async function handler(req, res) {
   try {
     const pool = await sql.connect(config);
     const result = await pool.request().query(`
-      SELECT TOP 30 TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE
-      FROM INFORMATION_SCHEMA.TABLES
-      ORDER BY TABLE_NAME
+      SELECT TOP 10 *
+      FROM centum_bi.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW
     `);
     await pool.close();
-    return res.status(200).json({ ok: true, tablas: result.recordset });
+    return res.status(200).json({ ok: true, filas: result.recordset });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
