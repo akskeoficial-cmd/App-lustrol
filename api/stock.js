@@ -16,27 +16,26 @@ module.exports = async function handler(req, res) {
 
   try {
     const pool = await sql.connect(config);
-    const result = await pool.request().query(`
-      SELECT
-        e.ArticuloID AS articuloId,
-        a.CodigoArticulo AS codigo,
-        a.NombreArticulo AS nombre,
-        e.SucursalFisicaID AS sucursalId,
-        e.SeccionSucursalID AS seccionId,
-        e.Existencias AS existencias
-      FROM centum_bi.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW e
-      INNER JOIN centum_bi.Articulos_VIEW a
-        ON a.ArticuloID = e.ArticuloID
-      WHERE e.SucursalFisicaID = 6084
-        AND e.SeccionSucursalID = 6633
-        AND e.EstadoStockID = 1
-      ORDER BY a.CodigoArticulo
+    const vistas = await pool.request().query(`
+      SELECT TABLE_NAME
+      FROM INFORMATION_SCHEMA.VIEWS
+      WHERE TABLE_SCHEMA = 'centum_bi'
+        AND TABLE_NAME LIKE '%Proveedor%'
     `);
+
+    const columnas = await pool.request().query(`
+      SELECT TABLE_NAME, COLUMN_NAME
+      FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = 'centum_bi'
+        AND TABLE_NAME LIKE '%Proveedor%'
+      ORDER BY TABLE_NAME, ORDINAL_POSITION
+    `);
+
     await pool.close();
     return res.status(200).json({
       ok: true,
-      total: result.recordset.length,
-      items: result.recordset
+      vistas: vistas.recordset,
+      columnas: columnas.recordset
     });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
