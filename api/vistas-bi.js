@@ -20,12 +20,13 @@ module.exports = async function handler(req, res) {
       SELECT
         TABLE_SCHEMA AS esquema,
         TABLE_NAME AS vista
-      FROM centum_bi.INFORMATION_SCHEMA.VIEWS
+      FROM INFORMATION_SCHEMA.VIEWS
       ORDER BY TABLE_NAME
     `);
     await pool.close();
     return res.status(200).json({
       ok: true,
+      base: config.database,
       total: result.recordset.length,
       vistas: result.recordset
     });
