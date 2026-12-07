@@ -14,44 +14,29 @@ module.exports = async function handler(req, res) {
     connectionTimeout: 15000
   };
 
+  let pool;
   try {
-    const pool = await sql.connect(config);
+    pool = await sql.connect(config);
 
-    const colsVentaItems = await pool.request().query(`
-      SELECT c.name AS COLUMN_NAME, t.name AS DATA_TYPE
-      FROM sys.columns c
-      INNER JOIN sys.objects o ON o.object_id = c.object_id
-      INNER JOIN sys.types t ON t.user_type_id = c.user_type_id
-      WHERE o.name = 'Venta_Items_VIEW'
-      ORDER BY c.column_id
-    `);
-
-    const colsVentas = await pool.request().query(`
-      SELECT c.name AS COLUMN_NAME, t.name AS DATA_TYPE
-      FROM sys.columns c
-      INNER JOIN sys.objects o ON o.object_id = c.object_id
-      INNER JOIN sys.types t ON t.user_type_id = c.user_type_id
-      WHERE o.name = 'Ventas_VIEW'
-      ORDER BY c.column_id
-    `);
-
-    const muestraItems = await pool.request().query(`
-      SELECT TOP 2 * FROM centum_bi.Venta_Items_VIEW
-    `);
+    const r1 = await pool.request().query(`SELECT TOP 1 * FROM centum_bi.Venta_Items_VIEW`);
+    const r2 = await pool.request().query(`SELECT TOP 1 * FROM centum_bi.Ventas_VIEW`);
 
     await pool.close();
 
     return res.status(200).json({
       ok: true,
-      ventaItemsColumnas: colsVentaItems.recordset,
-      ventasColumnas: colsVentas.recordset,
-      muestraVentaItems: muestraItems.recordset
+      ventaItemsCols: r1.recordset[0] ? Object.keys(r1.recordset[0]) : [],
+      ventaItemsSample: r1.recordset[0] || null,
+      ventasCols: r2.recordset[0] ? Object.keys(r2.recordset[0]) : [],
+      ventasSample: r2.recordset[0] || null
     });
   } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
-  }
-};
-  } catch (err) {
-    return res.status(500).json({ ok: false, error: err.message });
+    if (pool) {
+      try { await pool.close(); } catch (_) {}
+    }
+    return res.status(500).json({
+      ok: false,
+      error: err.message
+    });
   }
 };
