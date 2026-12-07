@@ -18,10 +18,23 @@ module.exports = async function handler(req, res) {
     const pool = await sql.connect(config);
     const result = await pool.request().query(`
       SELECT
-        TABLE_SCHEMA AS esquema,
-        TABLE_NAME AS vista
-      FROM centum_bi.INFORMATION_SCHEMA.VIEWS
-      ORDER BY TABLE_NAME
+        e.ArticuloID AS articuloId,
+        a.CodigoArticulo AS codigo,
+        a.NombreArticulo AS nombre,
+        a.ProveedorID AS proveedorId,
+        p.RazonSocialProveedor AS proveedor,
+        e.SucursalFisicaID AS sucursalId,
+        e.SeccionSucursalID AS seccionId,
+        e.Existencias AS existencias
+      FROM centum_bi.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW e
+      INNER JOIN centum_bi.Articulos_VIEW a
+        ON a.ArticuloID = e.ArticuloID
+      LEFT JOIN centum_bi.Proveedores_VIEW p
+        ON p.ProveedorID = a.ProveedorID
+      WHERE e.SucursalFisicaID = 6084
+        AND e.SeccionSucursalID = 6633
+        AND e.EstadoStockID = 1
+      ORDER BY a.CodigoArticulo
     `);
     await pool.close();
     return res.status(200).json({
