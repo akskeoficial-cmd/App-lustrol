@@ -35,7 +35,6 @@ module.exports = async function handler(req, res) {
             ON v.VentaID = vi.VentaID
           WHERE ISNULL(v.Anulado, 0) = 0
             AND v.SucursalFisicaID = 6084
-            AND v.SeccionSucursalFisicaID = 6633
             AND vi.Cantidad > 0
         ),
         ResumenVentas AS (
@@ -53,7 +52,6 @@ module.exports = async function handler(req, res) {
             SUM(Existencias) AS stockActual
           FROM centum_bi.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW
           WHERE SucursalFisicaID = 6084
-            AND SeccionSucursalFisicaID = 6633
             AND EstadoStockID = 1
           GROUP BY ArticuloID
         )
@@ -77,7 +75,9 @@ module.exports = async function handler(req, res) {
           ON s.ArticuloID = a.ArticuloID
         LEFT JOIN ResumenVentas rv
           ON rv.ArticuloID = a.ArticuloID
-        WHERE ISNULL(s.stockActual, 0) <> 0 OR ISNULL(rv.unidadesPeriodo, 0) > 0 OR rv.ultimaVenta IS NOT NULL
+        WHERE ISNULL(s.stockActual, 0) <> 0
+           OR ISNULL(rv.unidadesPeriodo, 0) > 0
+           OR rv.ultimaVenta IS NOT NULL
       `);
 
     await pool.close();
