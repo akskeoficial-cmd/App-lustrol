@@ -18,17 +18,21 @@ module.exports = async function handler(req, res) {
     const pool = await sql.connect(config);
 
     const colsVentaItems = await pool.request().query(`
-      SELECT COLUMN_NAME, DATA_TYPE
-      FROM INFORMATION_SCHEMA.COLUMNS
-      WHERE TABLE_SCHEMA = 'centum_bi' AND TABLE_NAME = 'Venta_Items_VIEW'
-      ORDER BY ORDINAL_POSITION
+      SELECT c.name AS COLUMN_NAME, t.name AS DATA_TYPE
+      FROM sys.columns c
+      INNER JOIN sys.objects o ON o.object_id = c.object_id
+      INNER JOIN sys.types t ON t.user_type_id = c.user_type_id
+      WHERE o.name = 'Venta_Items_VIEW'
+      ORDER BY c.column_id
     `);
 
     const colsVentas = await pool.request().query(`
-      SELECT COLUMN_NAME, DATA_TYPE
-      FROM INFORMATION_SCHEMA.COLUMNS
-      WHERE TABLE_SCHEMA = 'centum_bi' AND TABLE_NAME = 'Ventas_VIEW'
-      ORDER BY ORDINAL_POSITION
+      SELECT c.name AS COLUMN_NAME, t.name AS DATA_TYPE
+      FROM sys.columns c
+      INNER JOIN sys.objects o ON o.object_id = c.object_id
+      INNER JOIN sys.types t ON t.user_type_id = c.user_type_id
+      WHERE o.name = 'Ventas_VIEW'
+      ORDER BY c.column_id
     `);
 
     const muestraItems = await pool.request().query(`
