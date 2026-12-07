@@ -16,26 +16,31 @@ module.exports = async function handler(req, res) {
 
   try {
     const pool = await sql.connect(config);
-    const vistas = await pool.request().query(`
-      SELECT TABLE_NAME
-      FROM INFORMATION_SCHEMA.VIEWS
-      WHERE TABLE_SCHEMA = 'centum_bi'
-        AND TABLE_NAME LIKE '%Proveedor%'
+    const result = await pool.request().query(`
+      SELECT
+        e.ArticuloID AS articuloId,
+        a.CodigoArticulo AS codigo,
+        a.NombreArticulo AS nombre,
+        a.ProveedorID AS proveedorId,
+        p.RazonSocialProveedor AS proveedor,
+        e.SucursalFisicaID AS sucursalId,
+        e.SeccionSucursalID AS seccionId,
+        e.Existencias AS existencias
+      FROM centum_bi.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW e
+      INNER JOIN centum_bi.Articulos_VIEW a
+        ON a.ArticuloID = e.ArticuloID
+      LEFT JOIN centum_bi.Proveedores_VIEW p
+        ON p.ProveedorID = a.ProveedorID
+      WHERE e.SucursalFisicaID = 6084
+        AND e.SeccionSucursalID = 6633
+        AND e.EstadoStockID = 1
+      ORDER BY a.CodigoArticulo
     `);
-
-    const columnas = await pool.request().query(`
-      SELECT TABLE_NAME, COLUMN_NAME
-      FROM INFORMATION_SCHEMA.COLUMNS
-      WHERE TABLE_SCHEMA = 'centum_bi'
-        AND TABLE_NAME LIKE '%Proveedor%'
-      ORDER BY TABLE_NAME, ORDINAL_POSITION
-    `);
-
     await pool.close();
     return res.status(200).json({
       ok: true,
-      vistas: vistas.recordset,
-      columnas: columnas.recordset
+      total: result.recordset.length,
+      items: result.recordset
     });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
