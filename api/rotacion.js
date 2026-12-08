@@ -1,82 +1,35 @@
 /* ============================================================================
-   api/rotacion.js — v71.2 «Análisis y Reposición» (Logística Lustrol)
+   api/rotacion.js — v71.3 «Análisis y Reposición» (Logística Lustrol)
    Endpoint serverless para Vercel (Node.js): GET /api/rotacion
-
-   Analiza rotación de ventas del depósito (SucursalFisicaID = 6084) desde
-   SQL Server (centum_bi) y devuelve, por artículo, las métricas que la
-   pestaña «Análisis y Reposición» de index.html consume para las 5 pestañas
-   (reubicación, ranking, compra/quiebre, mínimos, vencimientos — los
-   vencimientos viven aparte, en Supabase).
-
-   Novedades v71.2 (contra el «Timeout: Request failed to complete in 15000ms»):
-   · requestTimeout 45000 y connectionTimeout 15000 (antes se usaba el default
-     de 15 s de mssql — exactamente el error que devolvía Producción).
-   · maxDuration = 60 s exportado en la función → NO hace falta vercel.json.
-   · Guardia interna a 52 s: si nada responde antes, la función devuelve un
-     JSON con el motivo en vez de dejar que Vercel la mate a los 60 s sin
-     mensaje (así el cartel de la app siempre explica qué pasó).
-   · Consultas optimizadas:
-       - El filtro de fechas se aplica PRIMERO sobre Ventas_VIEW (CTE) y el
-         JOIN a Venta_Items_VIEW va después → ya no se escanea el histórico.
-       - ultimaVenta acotada a los últimos 365 días (antes barría TODO el
-         histórico — era la consulta que se pasaba de 15 s). La clasificación
-         no cambia: inactivoDias ≤ 365, así que «sin venta hace más de 365»
-         ya era SIN_MOVIMIENTO igual.
-       - Solo columnas necesarias (nunca SELECT *) y las 4 consultas corren
-         EN PARALELO (Promise.all) sobre un pool con hasta 4 conexiones.
-   · Las 5 vistas se resuelven dinámicamente leyendo centum_bi.sys.views
-     (esquema dbo, centum_bi o el que sea) — si falta alguna, el error dice
-     exactamente cuál.
-   · Si la conexión falla, el pool se reinicia y el próximo intento reconecta.
-   · El body de error siempre es { ok:false, error: "<motivo real>" } y el
-     front lo muestra en el cartel, para diagnosticar sin abrir logs.
-
-   Variables de entorno requeridas (Vercel → Settings → Environment Variables,
-   para Production/Preview/Development):
-     DB_HOST, DB_PORT, DB_NAME (=centum_bi), DB_USER, DB_PASSWORD
-   Dependencia: `mssql` en package.json (npm i mssql).
-
-   Parámetros por query string (todos opcionales):
-     dias                Ventana de análisis de ventas: 30 | 60 | 90 | 180 (default 90)
-     inactivoDias        Días sin venta para clasificar SIN_MOVIMIENTO (default 90)
-     coberturaMinimaDias Días de venta para el stock mínimo sugerido (default 10)
-     coberturaCompraDias Días de venta objetivo para sugerir compra (default 20)
-
-   Respuesta:
-   { ok:true, generadoEn, sucursal:6084, parametros:{...}, total:N, articulos:[{
-       articuloId, sku, nombre, proveedorId, proveedor,
-       unidadesPeriodo, cantVentasPeriodo, cantPedidosPeriodo,
-       promedioDiario, ultimaVenta (ISO|null), diasSinVenta (int|null),
-       clasificacion: 'ALTA_ROTACION'|'BAJA_ROTACION'|'SIN_MOVIMIENTO',
-       stockActual, stockMinimoSugerido, coberturaDiasActual (int|null),
-       cantidadSugeridaCompra, enRiesgo (bool)
-     }] }
    ============================================================================ */
 const sql = require('mssql');
 
 const SUCURSAL = 6084;          // depósito Lustrol (regla fija del negocio)
 const ESTADO_STOCK = 1;         // EstadoStockID = 1 (stock disponible)
 const DB_VISTAS = 'centum_bi';  // base donde viven las vistas del BI
-const NOMBRES_VISTAS = [
+const VISTAS_BASE = [
   'Venta_Items_VIEW',
-  'Ventas_VIEW',
   'Articulos_VIEW',
   'Proveedores_VIEW',
   'ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW',
+];
+const CANDIDATAS_CABECERA_VENTAS = [
+  'Ventas_VIEW',
+  'VentasCabecera_VIEW',
+  'Comprobantes_VIEW',
+  'ComprobantesVenta_VIEW',
+  'Facturas_VIEW',
 ];
 const VENTANAS_VALIDAS = [30, 60, 90, 180];
 const DIAS_DEFAULT = 90;
 const INACTIVO_DEFAULT = 90;
 const COB_MIN_DEFAULT = 10;
 const COB_COMPRA_DEFAULT = 20;
-const MAX_FILAS = 5000;              // cota de seguridad para el payload
-const ULTIMA_VENTA_DIAS = 365;       // ventana máxima para buscar la última venta
-const MAX_DURATION_S = 60;           // techo para Vercel (máx. del plan Hobby)
-const PLAZO_INTERNO_MS = 52000;      // respondemos con error ANTES de que Vercel corte a los 60 s
+const MAX_FILAS = 5000;
+const ULTIMA_VENTA_DIAS = 365;
+const MAX_DURATION_S = 60;
+const PLAZO_INTERNO_MS = 52000;
 
-/* Pool de conexiones reutilizable entre invocaciones (patrón estándar Vercel + mssql).
-   Si una conexión falla, se limpia la promesa cacheada para que el próximo
-   intento reconecte en lugar de devolver el mismo error para siempre. */
 function getPool() {
   if (getPool.promise) return getPool.promise;
   const cfg = {
@@ -86,7 +39,7 @@ function getPool() {
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,
     options: { encrypt: true, trustServerCertificate: true },
-    requestTimeout: 45000,      // antes 15000 (default de mssql) → ahí moría el análisis
+    requestTimeout: 45000,
     connectionTimeout: 15000,
     pool: { max: 4, min: 0, idleTimeoutMillis: 30000 },
   };
@@ -94,45 +47,143 @@ function getPool() {
     return Promise.reject(new Error('Faltan variables de entorno DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD en Vercel (Settings → Environment Variables).'));
   }
   const p = new sql.ConnectionPool(cfg).connect();
-  p.catch(() => { getPool.promise = null; });   // el próximo intento reconecta
+  p.catch(() => { getPool.promise = null; });
   getPool.promise = p;
   return p;
 }
 
-/* Resuelve el esquema real de cada vista leyendo centum_bi.sys.views.
-   Devuelve { nombreVista: '[centum_bi].[esquema].[vista]' } y se recuerda por pool. */
+const corchetes = t => '[' + String(t).replace(/]/g, ']]') + ']';
+const fqVista = (esquema, vista) => `${corchetes(DB_VISTAS)}.${corchetes(esquema || 'dbo')}.${corchetes(vista)}`;
+
 async function resolverVistas(pool) {
   if (pool.__vistasResueltas) return pool.__vistasResueltas;
-  const corchetes = t => '[' + String(t).replace(/]/g, ']]') + ']';
-  let mapa = null;
+
+  const todasBuscadas = [...new Set([...VISTAS_BASE, ...CANDIDATAS_CABECERA_VENTAS])];
+  let mapa = new Map();
+  let todasLasVistas = [];
+
   try {
     const r = await pool.request().query(
       `SELECT v.name AS vista, s.name AS esquema
        FROM ${corchetes(DB_VISTAS)}.sys.views v
-       JOIN ${corchetes(DB_VISTAS)}.sys.schemas s ON s.schema_id = v.schema_id
-       WHERE v.name IN (${NOMBRES_VISTAS.map(n => `'${n}'`).join(',')})`);
-    mapa = new Map(r.recordset.map(f => [f.vista, f.esquema]));
+       JOIN ${corchetes(DB_VISTAS)}.sys.schemas s ON s.schema_id = v.schema_id`
+    );
+    todasLasVistas = r.recordset.map(f => ({ vista: f.vista, esquema: f.esquema }));
+    mapa = new Map(todasLasVistas.map(f => [f.vista, f.esquema]));
   } catch (eSys) {
-    /* sin permiso para leer metadatos: asumimos el esquema dbo clásico */
-    mapa = new Map(NOMBRES_VISTAS.map(n => [n, 'dbo']));
+    mapa = new Map(todasBuscadas.map(n => [n, 'dbo']));
   }
-  const faltan = NOMBRES_VISTAS.filter(n => !mapa.has(n));
-  if (faltan.length) {
-    throw new Error(`No se encontraron estas vistas en ${DB_VISTAS}: ${faltan.join(', ')}. Verificá nombres y esquema (se buscó en ${DB_VISTAS}.sys.views).`);
+
+  const faltanBase = VISTAS_BASE.filter(n => !mapa.has(n));
+  if (faltanBase.length) {
+    throw new Error(`No se encontraron estas vistas base en ${DB_VISTAS}: ${faltanBase.join(', ')}.`);
   }
-  const resuelto = {};
-  for (const n of NOMBRES_VISTAS) resuelto[n] = `${corchetes(DB_VISTAS)}.${corchetes(mapa.get(n))}.${corchetes(n)}`;
+
+  let cabeceraVista = null;
+  for (const cand of CANDIDATAS_CABECERA_VENTAS) {
+    if (mapa.has(cand)) {
+      cabeceraVista = fqVista(mapa.get(cand), cand);
+      break;
+    }
+  }
+
+  // Si no matcheó ninguna candidata exacta, busca alguna vista que parezca cabecera de ventas
+  if (!cabeceraVista && todasLasVistas.length) {
+    const matchLibre = todasLasVistas.find(f =>
+      /venta|comprobant|factur/i.test(f.vista) && !/item|detalle|renglon|articulo|cliente|vendedor/i.test(f.vista)
+    );
+    if (matchLibre) {
+      cabeceraVista = fqVista(matchLibre.esquema, matchLibre.vista);
+    }
+  }
+
+  const resuelto = { cabeceraVista };
+  for (const n of VISTAS_BASE) {
+    resuelto[n] = fqVista(mapa.get(n), n);
+  }
+
   pool.__vistasResueltas = resuelto;
   return resuelto;
 }
 
-/* Respuesta segura: si el plazo interno ya respondió, no volver a escribir */
+async function consultarVentasConFallback(pool, V, sucursal, dias, diasUltima) {
+  // Intento 1: con vista de cabecera resuelta (JOIN por VentaID)
+  if (V.cabeceraVista) {
+    try {
+      const [rsVentana, rsUltima] = await Promise.all([
+        pool.request()
+          .input('sucursal', sql.Int, sucursal)
+          .input('dias', sql.Int, dias)
+          .query(`WITH VentasF AS (
+                    SELECT VentaID
+                    FROM ${V.cabeceraVista}
+                    WHERE SucursalFisicaID = @sucursal
+                      AND ISNULL(Anulado, 0) = 0
+                      AND FechaDocumento >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
+                  )
+                  SELECT vi.ArticuloID,
+                         SUM(vi.Cantidad) AS unidades,
+                         COUNT(*) AS renglones,
+                         COUNT(DISTINCT vi.VentaID) AS pedidos
+                  FROM VentasF v
+                  JOIN ${V.Venta_Items_VIEW} vi ON vi.VentaID = v.VentaID
+                  GROUP BY vi.ArticuloID`),
+        pool.request()
+          .input('sucursal', sql.Int, sucursal)
+          .input('diasUltima', sql.Int, diasUltima)
+          .query(`WITH VentasF AS (
+                    SELECT VentaID, FechaDocumento
+                    FROM ${V.cabeceraVista}
+                    WHERE SucursalFisicaID = @sucursal
+                      AND ISNULL(Anulado, 0) = 0
+                      AND FechaDocumento >= DATEADD(DAY, -@diasUltima, CAST(GETDATE() AS date))
+                  )
+                  SELECT vi.ArticuloID, MAX(v.FechaDocumento) AS ultimaVenta
+                  FROM VentasF v
+                  JOIN ${V.Venta_Items_VIEW} vi ON vi.VentaID = v.VentaID
+                  GROUP BY vi.ArticuloID`),
+      ]);
+      return { rsVentana, rsUltima };
+    } catch (errCabecera) {
+      // Si falla por nombres de columnas en cabeceraVista, cae al modo directo en Venta_Items_VIEW
+      console.warn('[rotacion] fallback a Venta_Items_VIEW:', errCabecera && errCabecera.message);
+    }
+  }
+
+  // Intento 2: directo sobre Venta_Items_VIEW (cuando la vista de ítems ya trae fecha/sucursal o no existe cabecera separada)
+  const [rsVentana, rsUltima] = await Promise.all([
+    pool.request()
+      .input('sucursal', sql.Int, sucursal)
+      .input('dias', sql.Int, dias)
+      .query(`SELECT ArticuloID,
+                     SUM(Cantidad) AS unidades,
+                     COUNT(*) AS renglones,
+                     COUNT(DISTINCT VentaID) AS pedidos
+              FROM ${V.Venta_Items_VIEW}
+              WHERE (@sucursal IS NULL OR SucursalFisicaID = @sucursal)
+                AND ISNULL(Anulado, 0) = 0
+                AND FechaDocumento >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
+              GROUP BY ArticuloID`),
+    pool.request()
+      .input('sucursal', sql.Int, sucursal)
+      .input('diasUltima', sql.Int, diasUltima)
+      .query(`SELECT ArticuloID,
+                     MAX(FechaDocumento) AS ultimaVenta
+              FROM ${V.Venta_Items_VIEW}
+              WHERE (@sucursal IS NULL OR SucursalFisicaID = @sucursal)
+                AND ISNULL(Anulado, 0) = 0
+                AND FechaDocumento >= DATEADD(DAY, -@diasUltima, CAST(GETDATE() AS date))
+              GROUP BY ArticuloID`),
+  ]);
+
+  return { rsVentana, rsUltima };
+}
+
 function enviar(res, code, data) {
   if (res.headersSent) return;
   res.status(code).json(data);
 }
 
-/* CORS abierto (la app web llama desde el navegador) + manejo de preflight */
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS');
@@ -154,45 +205,10 @@ async function analizar(req, res) {
   const coberturaCompraDias = num(q.coberturaCompraDias, COB_COMPRA_DEFAULT, 1, 365);
 
   const pool = await getPool();
-  const V = await resolverVistas(pool);   // V.Venta_Items_VIEW, V.Ventas_VIEW, ...
+  const V = await resolverVistas(pool);
 
-  /* Las 4 consultas son independientes: corren en paralelo sobre el pool.
-     En las dos de ventas, el CTE filtra PRIMERO Ventas_VIEW (sucursal + no
-     anulado + ventana de fechas) y recién después se une a Venta_Items_VIEW,
-     para no escanear el histórico completo. Solo columnas necesarias. */
-  const [rsVentana, rsUltima, rsStock, rsArt] = await Promise.all([
-    pool.request()
-      .input('sucursal', sql.Int, SUCURSAL)
-      .input('dias', sql.Int, dias)
-      .query(`WITH VentasF AS (
-                SELECT VentaID
-                FROM ${V.Ventas_VIEW}
-                WHERE SucursalFisicaID = @sucursal
-                  AND ISNULL(Anulado, 0) = 0
-                  AND FechaDocumento >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
-              )
-              SELECT vi.ArticuloID,
-                     SUM(vi.Cantidad) AS unidades,
-                     COUNT(*) AS renglones,
-                     COUNT(DISTINCT vi.VentaID) AS pedidos
-              FROM VentasF v
-              JOIN ${V.Venta_Items_VIEW} vi ON vi.VentaID = v.VentaID
-              GROUP BY vi.ArticuloID`),
-    /* última venta acotada a los últimos 365 días (antes barría todo el histórico) */
-    pool.request()
-      .input('sucursal', sql.Int, SUCURSAL)
-      .input('diasUltima', sql.Int, ULTIMA_VENTA_DIAS)
-      .query(`WITH VentasF AS (
-                SELECT VentaID, FechaDocumento
-                FROM ${V.Ventas_VIEW}
-                WHERE SucursalFisicaID = @sucursal
-                  AND ISNULL(Anulado, 0) = 0
-                  AND FechaDocumento >= DATEADD(DAY, -@diasUltima, CAST(GETDATE() AS date))
-              )
-              SELECT vi.ArticuloID, MAX(v.FechaDocumento) AS ultimaVenta
-              FROM VentasF v
-              JOIN ${V.Venta_Items_VIEW} vi ON vi.VentaID = v.VentaID
-              GROUP BY vi.ArticuloID`),
+  const [{ rsVentana, rsUltima }, rsStock, rsArt] = await Promise.all([
+    consultarVentasConFallback(pool, V, SUCURSAL, dias, ULTIMA_VENTA_DIAS),
     pool.request()
       .input('sucursal', sql.Int, SUCURSAL)
       .input('estado', sql.Int, ESTADO_STOCK)
@@ -212,18 +228,17 @@ async function analizar(req, res) {
 
   const hoy = new Date();
   hoy.setHours(0, 0, 0, 0);
-  const ventana = new Map();   // ArticuloID -> venta de la ventana
+  const ventana = new Map();
   for (const r of rsVentana.recordset) ventana.set(r.ArticuloID, r);
-  const ultima = new Map();    // ArticuloID -> última venta histórica (hasta 365 días)
+  const ultima = new Map();
   for (const r of rsUltima.recordset) ultima.set(r.ArticuloID, r.ultimaVenta);
-  const stock = new Map();     // ArticuloID -> stock disponible
+  const stock = new Map();
   for (const r of rsStock.recordset) stock.set(r.ArticuloID, Number(r.stock) || 0);
 
   const articulos = [];
   for (const a of rsArt.recordset) {
     const v = ventana.get(a.ArticuloID);
     const stockActual = stock.get(a.ArticuloID) || 0;
-    /* base del análisis: artículos con stock disponible o con ventas en el período */
     if (!stockActual && !v) continue;
 
     const unidadesPeriodo = v ? Math.round(Number(v.unidades) || 0) : 0;
@@ -233,7 +248,6 @@ async function analizar(req, res) {
 
     const ult = ultima.get(a.ArticuloID) || null;
     const ultimaVenta = ult ? new Date(ult).toISOString() : null;
-    /* sin fila en los últimos 365 días → sin movimiento (inactivoDias ≤ 365 siempre) */
     const diasSinVenta = ult ? Math.max(0, Math.floor((hoy - new Date(ult)) / 86400000)) : null;
 
     let clasificacion;
@@ -273,7 +287,6 @@ async function analizar(req, res) {
     if (articulos.length >= MAX_FILAS) break;
   }
 
-  /* ranking: primero lo que más sale */
   articulos.sort((x, y) => y.unidadesPeriodo - x.unidadesPeriodo || (x.nombre || '').localeCompare(y.nombre || ''));
 
   return enviar(res, 200, {
@@ -291,8 +304,6 @@ module.exports = async (req, res) => {
   if (req.method === 'OPTIONS') return res.status(204).end();
   if (req.method !== 'GET') return enviar(res, 405, { ok: false, error: 'Método no permitido (usá GET).' });
 
-  /* Plazo interno: si en 52 s nada respondió, contestamos con el motivo
-     (a los 60 s Vercel cortaría sin mensaje útil para el usuario). */
   let timer = null;
   try {
     return await Promise.race([
@@ -300,7 +311,6 @@ module.exports = async (req, res) => {
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('__PLAZO__')), PLAZO_INTERNO_MS); }),
     ]);
   } catch (err) {
-    /* si la conexión quedó rota o el pool cayó, el próximo intento reconecta */
     getPool.promise = null;
     const esPlazo = err && err.message === '__PLAZO__';
     const motivo = esPlazo
@@ -313,6 +323,4 @@ module.exports = async (req, res) => {
   }
 };
 
-/* Techo de ejecución para Vercel (Node.js runtime acepta el export estático;
-   con esto NO hace falta configurar maxDuration en vercel.json). */
 module.exports.maxDuration = MAX_DURATION_S;
