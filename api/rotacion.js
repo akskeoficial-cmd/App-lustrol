@@ -1,5 +1,5 @@
 /* ============================================================================
-   api/rotacion.js — v71.6 «Análisis y Reposición» (Logística Lustrol)
+   api/rotacion.js — v71.7 «Análisis y Reposición» (Logística Lustrol)
    Endpoint serverless para Vercel (Node.js): GET /api/rotacion
    ============================================================================ */
 const sql = require('mssql');
@@ -45,37 +45,52 @@ const fqVista = (esquema, vista) => `${corchetes(DB_VISTAS)}.${corchetes(esquema
 
 async function inspeccionarCatalogo(pool) {
   if (pool.__catalogoBI) return pool.__catalogoBI;
-  const rVistas = await pool.request().query(
-    `SELECT v.object_id, v.name AS vista, s.name AS esquema
-     FROM ${corchetes(DB_VISTAS)}.sys.views v
-     JOIN ${corchetes(DB_VISTAS)}.sys.schemas s ON s.schema_id = v.schema_id
-     ORDER BY v.name`
-  );
-  const rCols = await pool.request().query(
-    `SELECT c.object_id, c.name AS columna
-     FROM ${corchetes(DB_VISTAS)}.sys.columns c
-     JOIN ${corchetes(DB_VISTAS)}.sys.views v ON v.object_id = c.object_id`
-  );
 
-  const colsPorObj = new Map();
-  for (const row of rCols.recordset) {
-    if (!colsPorObj.has(row.object_id)) colsPorObj.set(row.object_id, []);
-    colsPorObj.get(row.object_id).push(row.columna);
+  let vistas = [];
+  try {
+    const rVistas = await pool.request().query(
+      `SELECT v.object_id, v.name AS vista, s.name AS esquema
+       FROM sys.views v
+       JOIN sys.schemas s ON s.schema_id = v.schema_id
+       ORDER BY v.name`
+    );
+    let colsPorObj = new Map();
+    try {
+      const rCols = await pool.request().query(
+        `SELECT c.object_id, c.name AS columna
+         FROM sys.columns c
+         JOIN sys.views v ON v.object_id = c.object_id`
+      );
+      for (const row of rCols.recordset) {
+        if (!colsPorObj.has(row.object_id)) colsPorObj.set(row.object_id, []);
+        colsPorObj.get(row.object_id).push(row.columna);
+      }
+    } catch (_) {
+      colsPorObj = new Map();
+    }
+
+    vistas = rVistas.recordset.map(v => ({
+      vista: v.vista,
+      esquema: v.esquema,
+      fqn: fqVista(v.esquema, v.vista),
+      columnas: colsPorObj.get(v.object_id) || [],
+    }));
+  } catch (_) {
+    vistas = [];
   }
-
-  const vistas = rVistas.recordset.map(v => ({
-    vista: v.vista,
-    esquema: v.esquema,
-    fqn: fqVista(v.esquema, v.vista),
-    columnas: colsPorObj.get(v.object_id) || [],
-  }));
 
   const pick = (preferidas, regex) => {
     for (const p of preferidas) {
       const hit = vistas.find(x => x.vista.toLowerCase() === p.toLowerCase());
       if (hit) return hit;
     }
-    if (regex) return vistas.find(x => regex.test(x.vista)) || null;
+    if (regex) {
+      const hitRegex = vistas.find(x => regex.test(x.vista));
+      if (hitRegex) return hitRegex;
+    }
+    if (preferidas.length) {
+      return { vista: preferidas[0], esquema: 'dbo', fqn: fqVista('dbo', preferidas[0]), columnas: [] };
+    }
     return null;
   };
 
@@ -85,7 +100,7 @@ async function inspeccionarCatalogo(pool) {
     itemsVenta: pick(['Venta_Items_VIEW', 'Ventas_Items_VIEW', 'VentasItems_VIEW'], /(venta|comprobant|factur).*(item|detalle|renglon)|(item|detalle|renglon).*(venta|comprobant|factur)/i),
     cabeceraVenta: pick(['Ventas_VIEW', 'VentasCabecera_VIEW', 'Comprobantes_VIEW'], /^(?=.*(venta|comprobant|factur))^(?!.*(item|detalle|renglon|articulo|cliente|vendedor)).*$/i),
     stock: pick(['ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW', 'ArticulosExistenciasSucursales_VIEW', 'ArticulosExistencias_VIEW', 'Existencias_VIEW'], /existencia|stock/i),
-    todasLasVistas: vistas.map(x => x.vista),
+    catalogoCount: vistas.length,
   };
 
   pool.__catalogoBI = resuelto;
@@ -93,11 +108,12 @@ async function inspeccionarCatalogo(pool) {
 }
 
 function pickCol(cols, candidatos) {
-  const lower = new Map((cols || []).map(c => [c.toLowerCase(), c]));
+  if (!cols || !cols.length) return candidatos[0];
+  const lower = new Map(cols.map(c => [c.toLowerCase(), c]));
   for (const cand of candidatos) {
     if (lower.has(cand.toLowerCase())) return lower.get(cand.toLowerCase());
   }
-  return null;
+  return candidatos[0];
 }
 
 async function obtenerArticulos(pool, cat, diag) {
@@ -106,10 +122,10 @@ async function obtenerArticulos(pool, cat, diag) {
     return [];
   }
   const cols = cat.articulos.columnas;
-  const colId = pickCol(cols, ['ArticuloID', 'IDArticulo', 'Id']) || 'ArticuloID';
-  const colSku = pickCol(cols, ['CodigoArticulo', 'Codigo', 'SKU', 'CodArticulo']) || 'CodigoArticulo';
-  const colNom = pickCol(cols, ['NombreArticulo', 'Nombre', 'Descripcion', 'Articulo']) || 'NombreArticulo';
-  const colProvId = pickCol(cols, ['ProveedorID', 'IDProveedor']);
+  const colId = pickCol(cols, ['ArticuloID', 'IDArticulo', 'Id']);
+  const colSku = pickCol(cols, ['CodigoArticulo', 'Codigo', 'SKU', 'CodArticulo']);
+  const colNom = pickCol(cols, ['NombreArticulo', 'Nombre', 'Descripcion', 'Articulo']);
+  const colProvId = cols.length ? cols.find(c => /proveedorid|idproveedor/i.test(c)) : 'ProveedorID';
 
   let joinProv = '';
   let selProv = 'NULL AS proveedor';
@@ -117,10 +133,8 @@ async function obtenerArticulos(pool, cat, diag) {
     const pCols = cat.proveedores.columnas;
     const pId = pickCol(pCols, ['ProveedorID', 'IDProveedor', 'Id']);
     const pNom = pickCol(pCols, ['RazonSocialProveedor', 'RazonSocial', 'Nombre', 'Proveedor']);
-    if (pId && pNom) {
-      joinProv = `LEFT JOIN ${cat.proveedores.fqn} p ON p.${corchetes(pId)} = a.${corchetes(colProvId)}`;
-      selProv = `p.${corchetes(pNom)} AS proveedor`;
-    }
+    joinProv = `LEFT JOIN ${cat.proveedores.fqn} p ON p.${corchetes(pId)} = a.${corchetes(colProvId)}`;
+    selProv = `p.${corchetes(pNom)} AS proveedor`;
   }
 
   const sqlTxt = `SELECT a.${corchetes(colId)} AS ArticuloID,
@@ -147,10 +161,10 @@ async function obtenerStock(pool, cat, sucursal, estado, diag) {
     return new Map();
   }
   const cols = cat.stock.columnas;
-  const colArt = pickCol(cols, ['ArticuloID', 'IDArticulo']) || 'ArticuloID';
-  const colCant = pickCol(cols, ['Existencias', 'Stock', 'Cantidad', 'Saldo', 'Existencia']) || 'Existencias';
-  const colSuc = pickCol(cols, ['SucursalFisicaID', 'SucursalID', 'IDSucursal']);
-  const colEst = pickCol(cols, ['EstadoStockID', 'IDEstadoStock', 'EstadoID']);
+  const colArt = pickCol(cols, ['ArticuloID', 'IDArticulo']);
+  const colCant = pickCol(cols, ['Existencias', 'Stock', 'Cantidad', 'Saldo', 'Existencia']);
+  const colSuc = cols.length ? cols.find(c => /sucursal/i.test(c)) : 'SucursalFisicaID';
+  const colEst = cols.length ? cols.find(c => /estado/i.test(c)) : 'EstadoStockID';
 
   const wheres = [`${corchetes(colCant)} <> 0`];
   const req = pool.request();
@@ -189,14 +203,13 @@ async function obtenerVentas(pool, cat, sucursal, dias, diasUltima, diag) {
   }
 
   const iCols = cat.itemsVenta.columnas;
-  const iArt = pickCol(iCols, ['ArticuloID', 'IDArticulo']) || 'ArticuloID';
-  const iCant = pickCol(iCols, ['Cantidad', 'Unidades', 'Cant']) || 'Cantidad';
-  const iVenta = pickCol(iCols, ['VentaID', 'ComprobanteID', 'FacturaID', 'IDVenta']) || 'VentaID';
-  const iFecha = pickCol(iCols, ['FechaDocumento', 'Fecha', 'FechaComprobante']);
-  const iSuc = pickCol(iCols, ['SucursalFisicaID', 'SucursalID', 'IDSucursal']);
-  const iAnul = pickCol(iCols, ['Anulado', 'EstaAnulado']);
+  const iArt = pickCol(iCols, ['ArticuloID', 'IDArticulo']);
+  const iCant = pickCol(iCols, ['Cantidad', 'Unidades', 'Cant']);
+  const iVenta = pickCol(iCols, ['VentaID', 'ComprobanteID', 'FacturaID', 'IDVenta']);
+  const iFecha = iCols.length ? iCols.find(c => /fecha/i.test(c)) : null;
+  const iSuc = iCols.length ? iCols.find(c => /sucursal/i.test(c)) : null;
+  const iAnul = iCols.length ? iCols.find(c => /anulado/i.test(c)) : null;
 
-  // Caso A: itemsVenta ya trae fecha
   if (iFecha) {
     const wheresBase = [];
     if (iSuc) wheresBase.push(`${corchetes(iSuc)} = @sucursal`);
@@ -235,13 +248,12 @@ async function obtenerVentas(pool, cat, sucursal, dias, diasUltima, diag) {
     }
   }
 
-  // Caso B: JOIN con cabeceraVenta
   if (cat.cabeceraVenta) {
     const cCols = cat.cabeceraVenta.columnas;
-    const cVenta = pickCol(cCols, ['VentaID', 'ComprobanteID', 'FacturaID', 'IDVenta']) || iVenta;
-    const cFecha = pickCol(cCols, ['FechaDocumento', 'Fecha', 'FechaComprobante']) || 'FechaDocumento';
-    const cSuc = pickCol(cCols, ['SucursalFisicaID', 'SucursalID', 'IDSucursal']);
-    const cAnul = pickCol(cCols, ['Anulado', 'EstaAnulado']);
+    const cVenta = pickCol(cCols, ['VentaID', 'ComprobanteID', 'FacturaID', 'IDVenta']);
+    const cFecha = pickCol(cCols, ['FechaDocumento', 'Fecha', 'FechaComprobante']);
+    const cSuc = cCols.length ? cCols.find(c => /sucursal/i.test(c)) : 'SucursalFisicaID';
+    const cAnul = cCols.length ? cCols.find(c => /anulado/i.test(c)) : 'Anulado';
 
     const wheresBase = [];
     if (cSuc) wheresBase.push(`c.${corchetes(cSuc)} = @sucursal`);
@@ -322,6 +334,7 @@ async function analizar(req, res) {
   const pool = await getPool();
   const cat = await inspeccionarCatalogo(pool);
   const diag = {
+    catalogoCount: cat.catalogoCount,
     vistasDetectadas: {
       articulos: cat.articulos ? cat.articulos.vista : null,
       proveedores: cat.proveedores ? cat.proveedores.vista : null,
