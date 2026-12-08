@@ -1,5 +1,5 @@
 /* ============================================================================
-   api/rotacion.js — v71.7 «Análisis y Reposición» (Logística Lustrol)
+   api/rotacion.js — v71.8 «Análisis y Reposición» (Logística Lustrol)
    Endpoint serverless para Vercel (Node.js): GET /api/rotacion
    ============================================================================ */
 const sql = require('mssql');
@@ -41,7 +41,15 @@ function getPool() {
 }
 
 const corchetes = t => '[' + String(t).replace(/]/g, ']]') + ']';
-const fqVista = (esquema, vista) => `${corchetes(DB_VISTAS)}.${corchetes(esquema || 'dbo')}.${corchetes(vista)}`;
+
+// Evita armar 'centum_bi.centum_bi.Vista' cuando el esquema se llama igual que la BD
+function fqVista(esquema, vista) {
+  const esc = esquema || 'dbo';
+  if (esc.toLowerCase() === DB_VISTAS.toLowerCase()) {
+    return `${corchetes(esc)}.${corchetes(vista)}`;
+  }
+  return `${corchetes(DB_VISTAS)}.${corchetes(esc)}.${corchetes(vista)}`;
+}
 
 async function inspeccionarCatalogo(pool) {
   if (pool.__catalogoBI) return pool.__catalogoBI;
@@ -147,10 +155,10 @@ async function obtenerArticulos(pool, cat, diag) {
 
   try {
     const r = await pool.request().query(sqlTxt);
-    diag.articulos = { vista: cat.articulos.vista, filas: r.recordset.length };
+    diag.articulos = { vista: cat.articulos.vista, fqn: cat.articulos.fqn, filas: r.recordset.length };
     return r.recordset;
   } catch (e) {
-    diag.articulos = { vista: cat.articulos.vista, error: e.message };
+    diag.articulos = { vista: cat.articulos.vista, fqn: cat.articulos.fqn, error: e.message };
     return [];
   }
 }
@@ -184,12 +192,12 @@ async function obtenerStock(pool, cat, sucursal, estado, diag) {
 
   try {
     const r = await req.query(sqlTxt);
-    diag.stock = { vista: cat.stock.vista, filtroSucursal: colSuc || null, filtroEstado: colEst || null, filas: r.recordset.length };
+    diag.stock = { vista: cat.stock.vista, fqn: cat.stock.fqn, filtroSucursal: colSuc || null, filtroEstado: colEst || null, filas: r.recordset.length };
     const m = new Map();
     for (const row of r.recordset) m.set(row.ArticuloID, Number(row.stock) || 0);
     return m;
   } catch (e) {
-    diag.stock = { vista: cat.stock.vista, error: e.message };
+    diag.stock = { vista: cat.stock.vista, fqn: cat.stock.fqn, error: e.message };
     return new Map();
   }
 }
@@ -293,12 +301,12 @@ async function obtenerVentas(pool, cat, sucursal, dias, diasUltima, diag) {
                   JOIN ${cat.itemsVenta.fqn} i ON i.${corchetes(iVenta)} = v.VentaID
                   GROUP BY i.${corchetes(iArt)}`),
       ]);
-      diag.ventas = { modo: 'join_cabecera', cabecera: cat.cabeceraVenta.vista, items: cat.itemsVenta.vista, filasVentana: rV.recordset.length };
+      diag.ventas = { modo: 'join_cabecera', cabecera: cat.cabeceraVenta.fqn, items: cat.itemsVenta.fqn, filasVentana: rV.recordset.length };
       for (const row of rV.recordset) ventanaMap.set(row.ArticuloID, row);
       for (const row of rU.recordset) ultimaMap.set(row.ArticuloID, row.ultimaVenta);
       return { ventanaMap, ultimaMap };
     } catch (e) {
-      diag.ventas = { modo: 'join_cabecera', cabecera: cat.cabeceraVenta.vista, error: e.message };
+      diag.ventas = { modo: 'join_cabecera', cabecera: cat.cabeceraVenta.fqn, error: e.message };
     }
   }
 
