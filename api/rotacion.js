@@ -1,5 +1,5 @@
 /* ============================================================================
-   api/rotacion.js — v71.3 «Análisis y Reposición» (Logística Lustrol)
+   api/rotacion.js — v71.4 «Análisis y Reposición» (Logística Lustrol)
    Endpoint serverless para Vercel (Node.js): GET /api/rotacion
    ============================================================================ */
 const sql = require('mssql');
@@ -11,7 +11,6 @@ const VISTAS_BASE = [
   'Venta_Items_VIEW',
   'Articulos_VIEW',
   'Proveedores_VIEW',
-  'ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW',
 ];
 const CANDIDATAS_CABECERA_VENTAS = [
   'Ventas_VIEW',
@@ -19,6 +18,14 @@ const CANDIDATAS_CABECERA_VENTAS = [
   'Comprobantes_VIEW',
   'ComprobantesVenta_VIEW',
   'Facturas_VIEW',
+];
+const CANDIDATAS_STOCK = [
+  'ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW',
+  'ArticulosExistenciasSucursales_VIEW',
+  'ArticulosExistencias_VIEW',
+  'ExistenciasSucursales_VIEW',
+  'StockSucursales_VIEW',
+  'Existencias_VIEW',
 ];
 const VENTANAS_VALIDAS = [30, 60, 90, 180];
 const DIAS_DEFAULT = 90;
@@ -58,7 +65,7 @@ const fqVista = (esquema, vista) => `${corchetes(DB_VISTAS)}.${corchetes(esquema
 async function resolverVistas(pool) {
   if (pool.__vistasResueltas) return pool.__vistasResueltas;
 
-  const todasBuscadas = [...new Set([...VISTAS_BASE, ...CANDIDATAS_CABECERA_VENTAS])];
+  const todasBuscadas = [...new Set([...VISTAS_BASE, ...CANDIDATAS_CABECERA_VENTAS, ...CANDIDATAS_STOCK])];
   let mapa = new Map();
   let todasLasVistas = [];
 
@@ -86,18 +93,26 @@ async function resolverVistas(pool) {
       break;
     }
   }
-
-  // Si no matcheó ninguna candidata exacta, busca alguna vista que parezca cabecera de ventas
   if (!cabeceraVista && todasLasVistas.length) {
-    const matchLibre = todasLasVistas.find(f =>
+    const matchVenta = todasLasVistas.find(f =>
       /venta|comprobant|factur/i.test(f.vista) && !/item|detalle|renglon|articulo|cliente|vendedor/i.test(f.vista)
     );
-    if (matchLibre) {
-      cabeceraVista = fqVista(matchLibre.esquema, matchLibre.vista);
-    }
+    if (matchVenta) cabeceraVista = fqVista(matchVenta.esquema, matchVenta.vista);
   }
 
-  const resuelto = { cabeceraVista };
+  let stockVista = null;
+  for (const cand of CANDIDATAS_STOCK) {
+    if (mapa.has(cand)) {
+      stockVista = fqVista(mapa.get(cand), cand);
+      break;
+    }
+  }
+  if (!stockVista && todasLasVistas.length) {
+    const matchStock = todasLasVistas.find(f => /existencia|stock/i.test(f.vista));
+    if (matchStock) stockVista = fqVista(matchStock.esquema, matchStock.vista);
+  }
+
+  const resuelto = { cabeceraVista, stockVista };
   for (const n of VISTAS_BASE) {
     resuelto[n] = fqVista(mapa.get(n), n);
   }
@@ -107,7 +122,6 @@ async function resolverVistas(pool) {
 }
 
 async function consultarVentasConFallback(pool, V, sucursal, dias, diasUltima) {
-  // Intento 1: con vista de cabecera resuelta (JOIN por VentaID)
   if (V.cabeceraVista) {
     try {
       const [rsVentana, rsUltima] = await Promise.all([
@@ -145,12 +159,10 @@ async function consultarVentasConFallback(pool, V, sucursal, dias, diasUltima) {
       ]);
       return { rsVentana, rsUltima };
     } catch (errCabecera) {
-      // Si falla por nombres de columnas en cabeceraVista, cae al modo directo en Venta_Items_VIEW
       console.warn('[rotacion] fallback a Venta_Items_VIEW:', errCabecera && errCabecera.message);
     }
   }
 
-  // Intento 2: directo sobre Venta_Items_VIEW (cuando la vista de ítems ya trae fecha/sucursal o no existe cabecera separada)
   const [rsVentana, rsUltima] = await Promise.all([
     pool.request()
       .input('sucursal', sql.Int, sucursal)
@@ -177,6 +189,33 @@ async function consultarVentasConFallback(pool, V, sucursal, dias, diasUltima) {
   ]);
 
   return { rsVentana, rsUltima };
+}
+
+async function consultarStockConFallback(pool, V, sucursal, estado) {
+  if (!V.stockVista) return { recordset: [] };
+  try {
+    return await pool.request()
+      .input('sucursal', sql.Int, sucursal)
+      .input('estado', sql.Int, estado)
+      .query(`SELECT ArticuloID, SUM(Existencias) AS stock
+              FROM ${V.stockVista}
+              WHERE (@sucursal IS NULL OR SucursalFisicaID = @sucursal)
+                AND (@estado IS NULL OR EstadoStockID = @estado)
+                AND Existencias <> 0
+              GROUP BY ArticuloID`);
+  } catch (e1) {
+    try {
+      return await pool.request()
+        .input('sucursal', sql.Int, sucursal)
+        .query(`SELECT ArticuloID, SUM(Existencias) AS stock
+                FROM ${V.stockVista}
+                WHERE (@sucursal IS NULL OR SucursalFisicaID = @sucursal)
+                  AND Existencias <> 0
+                GROUP BY ArticuloID`);
+    } catch (e2) {
+      return { recordset: [] };
+    }
+  }
 }
 
 function enviar(res, code, data) {
@@ -209,15 +248,7 @@ async function analizar(req, res) {
 
   const [{ rsVentana, rsUltima }, rsStock, rsArt] = await Promise.all([
     consultarVentasConFallback(pool, V, SUCURSAL, dias, ULTIMA_VENTA_DIAS),
-    pool.request()
-      .input('sucursal', sql.Int, SUCURSAL)
-      .input('estado', sql.Int, ESTADO_STOCK)
-      .query(`SELECT ArticuloID, SUM(Existencias) AS stock
-              FROM ${V.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW}
-              WHERE SucursalFisicaID = @sucursal
-                AND EstadoStockID = @estado
-                AND Existencias <> 0
-              GROUP BY ArticuloID`),
+    consultarStockConFallback(pool, V, SUCURSAL, ESTADO_STOCK),
     pool.request()
       .query(`SELECT a.ArticuloID, a.CodigoArticulo, a.NombreArticulo, a.ProveedorID,
                      p.RazonSocialProveedor AS proveedor
