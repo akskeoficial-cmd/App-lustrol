@@ -1,13 +1,25 @@
 /* ============================================================================
-   api/rotacion.js — v71.8 «Análisis y Reposición» (Logística Lustrol)
+   api/rotacion.js — v71.3 «Análisis y Reposición» (Logística Lustrol)
    Endpoint serverless para Vercel (Node.js): GET /api/rotacion
    ============================================================================ */
 const sql = require('mssql');
 
-const SUCURSAL = 6084;
-const ESTADO_STOCK = 1;
-const DB_VISTAS = 'centum_bi';
-
+const SUCURSAL = 6084;          // depósito Lustrol (regla fija del negocio)
+const ESTADO_STOCK = 1;         // EstadoStockID = 1 (stock disponible)
+const DB_VISTAS = 'centum_bi';  // base donde viven las vistas del BI
+const VISTAS_BASE = [
+  'Venta_Items_VIEW',
+  'Articulos_VIEW',
+  'Proveedores_VIEW',
+  'ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW',
+];
+const CANDIDATAS_CABECERA_VENTAS = [
+  'Ventas_VIEW',
+  'VentasCabecera_VIEW',
+  'Comprobantes_VIEW',
+  'ComprobantesVenta_VIEW',
+  'Facturas_VIEW',
+];
 const VENTANAS_VALIDAS = [30, 60, 90, 180];
 const DIAS_DEFAULT = 90;
 const INACTIVO_DEFAULT = 90;
@@ -32,7 +44,7 @@ function getPool() {
     pool: { max: 4, min: 0, idleTimeoutMillis: 30000 },
   };
   if (!cfg.server || !cfg.database || !cfg.user || !cfg.password) {
-    return Promise.reject(new Error('Faltan variables de entorno DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD en Vercel.'));
+    return Promise.reject(new Error('Faltan variables de entorno DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD en Vercel (Settings → Environment Variables).'));
   }
   const p = new sql.ConnectionPool(cfg).connect();
   p.catch(() => { getPool.promise = null; });
@@ -41,277 +53,130 @@ function getPool() {
 }
 
 const corchetes = t => '[' + String(t).replace(/]/g, ']]') + ']';
+const fqVista = (esquema, vista) => `${corchetes(DB_VISTAS)}.${corchetes(esquema || 'dbo')}.${corchetes(vista)}`;
 
-// Evita armar 'centum_bi.centum_bi.Vista' cuando el esquema se llama igual que la BD
-function fqVista(esquema, vista) {
-  const esc = esquema || 'dbo';
-  if (esc.toLowerCase() === DB_VISTAS.toLowerCase()) {
-    return `${corchetes(esc)}.${corchetes(vista)}`;
-  }
-  return `${corchetes(DB_VISTAS)}.${corchetes(esc)}.${corchetes(vista)}`;
-}
+async function resolverVistas(pool) {
+  if (pool.__vistasResueltas) return pool.__vistasResueltas;
 
-async function inspeccionarCatalogo(pool) {
-  if (pool.__catalogoBI) return pool.__catalogoBI;
+  const todasBuscadas = [...new Set([...VISTAS_BASE, ...CANDIDATAS_CABECERA_VENTAS])];
+  let mapa = new Map();
+  let todasLasVistas = [];
 
-  let vistas = [];
   try {
-    const rVistas = await pool.request().query(
-      `SELECT v.object_id, v.name AS vista, s.name AS esquema
-       FROM sys.views v
-       JOIN sys.schemas s ON s.schema_id = v.schema_id
-       ORDER BY v.name`
+    const r = await pool.request().query(
+      `SELECT v.name AS vista, s.name AS esquema
+       FROM ${corchetes(DB_VISTAS)}.sys.views v
+       JOIN ${corchetes(DB_VISTAS)}.sys.schemas s ON s.schema_id = v.schema_id`
     );
-    let colsPorObj = new Map();
-    try {
-      const rCols = await pool.request().query(
-        `SELECT c.object_id, c.name AS columna
-         FROM sys.columns c
-         JOIN sys.views v ON v.object_id = c.object_id`
-      );
-      for (const row of rCols.recordset) {
-        if (!colsPorObj.has(row.object_id)) colsPorObj.set(row.object_id, []);
-        colsPorObj.get(row.object_id).push(row.columna);
-      }
-    } catch (_) {
-      colsPorObj = new Map();
-    }
-
-    vistas = rVistas.recordset.map(v => ({
-      vista: v.vista,
-      esquema: v.esquema,
-      fqn: fqVista(v.esquema, v.vista),
-      columnas: colsPorObj.get(v.object_id) || [],
-    }));
-  } catch (_) {
-    vistas = [];
+    todasLasVistas = r.recordset.map(f => ({ vista: f.vista, esquema: f.esquema }));
+    mapa = new Map(todasLasVistas.map(f => [f.vista, f.esquema]));
+  } catch (eSys) {
+    mapa = new Map(todasBuscadas.map(n => [n, 'dbo']));
   }
 
-  const pick = (preferidas, regex) => {
-    for (const p of preferidas) {
-      const hit = vistas.find(x => x.vista.toLowerCase() === p.toLowerCase());
-      if (hit) return hit;
-    }
-    if (regex) {
-      const hitRegex = vistas.find(x => regex.test(x.vista));
-      if (hitRegex) return hitRegex;
-    }
-    if (preferidas.length) {
-      return { vista: preferidas[0], esquema: 'dbo', fqn: fqVista('dbo', preferidas[0]), columnas: [] };
-    }
-    return null;
-  };
+  const faltanBase = VISTAS_BASE.filter(n => !mapa.has(n));
+  if (faltanBase.length) {
+    throw new Error(`No se encontraron estas vistas base en ${DB_VISTAS}: ${faltanBase.join(', ')}.`);
+  }
 
-  const resuelto = {
-    articulos: pick(['Articulos_VIEW', 'Articulo_VIEW', 'Productos_VIEW'], /articul|producto/i),
-    proveedores: pick(['Proveedores_VIEW', 'Proveedor_VIEW'], /provee/i),
-    itemsVenta: pick(['Venta_Items_VIEW', 'Ventas_Items_VIEW', 'VentasItems_VIEW'], /(venta|comprobant|factur).*(item|detalle|renglon)|(item|detalle|renglon).*(venta|comprobant|factur)/i),
-    cabeceraVenta: pick(['Ventas_VIEW', 'VentasCabecera_VIEW', 'Comprobantes_VIEW'], /^(?=.*(venta|comprobant|factur))^(?!.*(item|detalle|renglon|articulo|cliente|vendedor)).*$/i),
-    stock: pick(['ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW', 'ArticulosExistenciasSucursales_VIEW', 'ArticulosExistencias_VIEW', 'Existencias_VIEW'], /existencia|stock/i),
-    catalogoCount: vistas.length,
-  };
+  let cabeceraVista = null;
+  for (const cand of CANDIDATAS_CABECERA_VENTAS) {
+    if (mapa.has(cand)) {
+      cabeceraVista = fqVista(mapa.get(cand), cand);
+      break;
+    }
+  }
 
-  pool.__catalogoBI = resuelto;
+  // Si no matcheó ninguna candidata exacta, busca alguna vista que parezca cabecera de ventas
+  if (!cabeceraVista && todasLasVistas.length) {
+    const matchLibre = todasLasVistas.find(f =>
+      /venta|comprobant|factur/i.test(f.vista) && !/item|detalle|renglon|articulo|cliente|vendedor/i.test(f.vista)
+    );
+    if (matchLibre) {
+      cabeceraVista = fqVista(matchLibre.esquema, matchLibre.vista);
+    }
+  }
+
+  const resuelto = { cabeceraVista };
+  for (const n of VISTAS_BASE) {
+    resuelto[n] = fqVista(mapa.get(n), n);
+  }
+
+  pool.__vistasResueltas = resuelto;
   return resuelto;
 }
 
-function pickCol(cols, candidatos) {
-  if (!cols || !cols.length) return candidatos[0];
-  const lower = new Map(cols.map(c => [c.toLowerCase(), c]));
-  for (const cand of candidatos) {
-    if (lower.has(cand.toLowerCase())) return lower.get(cand.toLowerCase());
-  }
-  return candidatos[0];
-}
-
-async function obtenerArticulos(pool, cat, diag) {
-  if (!cat.articulos) {
-    diag.articulos = 'No se encontró vista de artículos';
-    return [];
-  }
-  const cols = cat.articulos.columnas;
-  const colId = pickCol(cols, ['ArticuloID', 'IDArticulo', 'Id']);
-  const colSku = pickCol(cols, ['CodigoArticulo', 'Codigo', 'SKU', 'CodArticulo']);
-  const colNom = pickCol(cols, ['NombreArticulo', 'Nombre', 'Descripcion', 'Articulo']);
-  const colProvId = cols.length ? cols.find(c => /proveedorid|idproveedor/i.test(c)) : 'ProveedorID';
-
-  let joinProv = '';
-  let selProv = 'NULL AS proveedor';
-  if (cat.proveedores && colProvId) {
-    const pCols = cat.proveedores.columnas;
-    const pId = pickCol(pCols, ['ProveedorID', 'IDProveedor', 'Id']);
-    const pNom = pickCol(pCols, ['RazonSocialProveedor', 'RazonSocial', 'Nombre', 'Proveedor']);
-    joinProv = `LEFT JOIN ${cat.proveedores.fqn} p ON p.${corchetes(pId)} = a.${corchetes(colProvId)}`;
-    selProv = `p.${corchetes(pNom)} AS proveedor`;
-  }
-
-  const sqlTxt = `SELECT a.${corchetes(colId)} AS ArticuloID,
-                         a.${corchetes(colSku)} AS CodigoArticulo,
-                         a.${corchetes(colNom)} AS NombreArticulo,
-                         ${colProvId ? `a.${corchetes(colProvId)}` : 'NULL'} AS ProveedorID,
-                         ${selProv}
-                  FROM ${cat.articulos.fqn} a
-                  ${joinProv}`;
-
-  try {
-    const r = await pool.request().query(sqlTxt);
-    diag.articulos = { vista: cat.articulos.vista, fqn: cat.articulos.fqn, filas: r.recordset.length };
-    return r.recordset;
-  } catch (e) {
-    diag.articulos = { vista: cat.articulos.vista, fqn: cat.articulos.fqn, error: e.message };
-    return [];
-  }
-}
-
-async function obtenerStock(pool, cat, sucursal, estado, diag) {
-  if (!cat.stock) {
-    diag.stock = 'No se encontró vista de stock';
-    return new Map();
-  }
-  const cols = cat.stock.columnas;
-  const colArt = pickCol(cols, ['ArticuloID', 'IDArticulo']);
-  const colCant = pickCol(cols, ['Existencias', 'Stock', 'Cantidad', 'Saldo', 'Existencia']);
-  const colSuc = cols.length ? cols.find(c => /sucursal/i.test(c)) : 'SucursalFisicaID';
-  const colEst = cols.length ? cols.find(c => /estado/i.test(c)) : 'EstadoStockID';
-
-  const wheres = [`${corchetes(colCant)} <> 0`];
-  const req = pool.request();
-  if (colSuc) {
-    wheres.push(`${corchetes(colSuc)} = @sucursal`);
-    req.input('sucursal', sql.Int, sucursal);
-  }
-  if (colEst) {
-    wheres.push(`${corchetes(colEst)} = @estado`);
-    req.input('estado', sql.Int, estado);
-  }
-
-  const sqlTxt = `SELECT ${corchetes(colArt)} AS ArticuloID, SUM(CAST(${corchetes(colCant)} AS float)) AS stock
-                  FROM ${cat.stock.fqn}
-                  WHERE ${wheres.join(' AND ')}
-                  GROUP BY ${corchetes(colArt)}`;
-
-  try {
-    const r = await req.query(sqlTxt);
-    diag.stock = { vista: cat.stock.vista, fqn: cat.stock.fqn, filtroSucursal: colSuc || null, filtroEstado: colEst || null, filas: r.recordset.length };
-    const m = new Map();
-    for (const row of r.recordset) m.set(row.ArticuloID, Number(row.stock) || 0);
-    return m;
-  } catch (e) {
-    diag.stock = { vista: cat.stock.vista, fqn: cat.stock.fqn, error: e.message };
-    return new Map();
-  }
-}
-
-async function obtenerVentas(pool, cat, sucursal, dias, diasUltima, diag) {
-  const ventanaMap = new Map();
-  const ultimaMap = new Map();
-  if (!cat.itemsVenta) {
-    diag.ventas = 'No se encontró vista de ítems de venta';
-    return { ventanaMap, ultimaMap };
-  }
-
-  const iCols = cat.itemsVenta.columnas;
-  const iArt = pickCol(iCols, ['ArticuloID', 'IDArticulo']);
-  const iCant = pickCol(iCols, ['Cantidad', 'Unidades', 'Cant']);
-  const iVenta = pickCol(iCols, ['VentaID', 'ComprobanteID', 'FacturaID', 'IDVenta']);
-  const iFecha = iCols.length ? iCols.find(c => /fecha/i.test(c)) : null;
-  const iSuc = iCols.length ? iCols.find(c => /sucursal/i.test(c)) : null;
-  const iAnul = iCols.length ? iCols.find(c => /anulado/i.test(c)) : null;
-
-  if (iFecha) {
-    const wheresBase = [];
-    if (iSuc) wheresBase.push(`${corchetes(iSuc)} = @sucursal`);
-    if (iAnul) wheresBase.push(`ISNULL(${corchetes(iAnul)}, 0) = 0`);
-
-    const wVentana = [...wheresBase, `${corchetes(iFecha)} >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))`];
-    const wUltima = [...wheresBase, `${corchetes(iFecha)} >= DATEADD(DAY, -@diasUltima, CAST(GETDATE() AS date))`];
-
+async function consultarVentasConFallback(pool, V, sucursal, dias, diasUltima) {
+  // Intento 1: con vista de cabecera resuelta (JOIN por VentaID)
+  if (V.cabeceraVista) {
     try {
-      const [rV, rU] = await Promise.all([
-        pool.request()
-          .input('sucursal', sql.Int, sucursal)
-          .input('dias', sql.Int, dias)
-          .query(`SELECT ${corchetes(iArt)} AS ArticuloID,
-                         SUM(CAST(${corchetes(iCant)} AS float)) AS unidades,
-                         COUNT(*) AS renglones,
-                         COUNT(DISTINCT ${corchetes(iVenta)}) AS pedidos
-                  FROM ${cat.itemsVenta.fqn}
-                  WHERE ${wVentana.join(' AND ')}
-                  GROUP BY ${corchetes(iArt)}`),
-        pool.request()
-          .input('sucursal', sql.Int, sucursal)
-          .input('diasUltima', sql.Int, diasUltima)
-          .query(`SELECT ${corchetes(iArt)} AS ArticuloID,
-                         MAX(${corchetes(iFecha)}) AS ultimaVenta
-                  FROM ${cat.itemsVenta.fqn}
-                  WHERE ${wUltima.join(' AND ')}
-                  GROUP BY ${corchetes(iArt)}`),
-      ]);
-      diag.ventas = { modo: 'itemsVenta_directo', vista: cat.itemsVenta.vista, filasVentana: rV.recordset.length };
-      for (const row of rV.recordset) ventanaMap.set(row.ArticuloID, row);
-      for (const row of rU.recordset) ultimaMap.set(row.ArticuloID, row.ultimaVenta);
-      return { ventanaMap, ultimaMap };
-    } catch (e) {
-      diag.ventas = { modo: 'itemsVenta_directo', error: e.message };
-    }
-  }
-
-  if (cat.cabeceraVenta) {
-    const cCols = cat.cabeceraVenta.columnas;
-    const cVenta = pickCol(cCols, ['VentaID', 'ComprobanteID', 'FacturaID', 'IDVenta']);
-    const cFecha = pickCol(cCols, ['FechaDocumento', 'Fecha', 'FechaComprobante']);
-    const cSuc = cCols.length ? cCols.find(c => /sucursal/i.test(c)) : 'SucursalFisicaID';
-    const cAnul = cCols.length ? cCols.find(c => /anulado/i.test(c)) : 'Anulado';
-
-    const wheresBase = [];
-    if (cSuc) wheresBase.push(`c.${corchetes(cSuc)} = @sucursal`);
-    if (cAnul) wheresBase.push(`ISNULL(c.${corchetes(cAnul)}, 0) = 0`);
-
-    const wVentana = [...wheresBase, `c.${corchetes(cFecha)} >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))`];
-    const wUltima = [...wheresBase, `c.${corchetes(cFecha)} >= DATEADD(DAY, -@diasUltima, CAST(GETDATE() AS date))`];
-
-    try {
-      const [rV, rU] = await Promise.all([
+      const [rsVentana, rsUltima] = await Promise.all([
         pool.request()
           .input('sucursal', sql.Int, sucursal)
           .input('dias', sql.Int, dias)
           .query(`WITH VentasF AS (
-                    SELECT c.${corchetes(cVenta)} AS VentaID
-                    FROM ${cat.cabeceraVenta.fqn} c
-                    WHERE ${wVentana.join(' AND ')}
+                    SELECT VentaID
+                    FROM ${V.cabeceraVista}
+                    WHERE SucursalFisicaID = @sucursal
+                      AND ISNULL(Anulado, 0) = 0
+                      AND FechaDocumento >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
                   )
-                  SELECT i.${corchetes(iArt)} AS ArticuloID,
-                         SUM(CAST(i.${corchetes(iCant)} AS float)) AS unidades,
+                  SELECT vi.ArticuloID,
+                         SUM(vi.Cantidad) AS unidades,
                          COUNT(*) AS renglones,
-                         COUNT(DISTINCT i.${corchetes(iVenta)}) AS pedidos
+                         COUNT(DISTINCT vi.VentaID) AS pedidos
                   FROM VentasF v
-                  JOIN ${cat.itemsVenta.fqn} i ON i.${corchetes(iVenta)} = v.VentaID
-                  GROUP BY i.${corchetes(iArt)}`),
+                  JOIN ${V.Venta_Items_VIEW} vi ON vi.VentaID = v.VentaID
+                  GROUP BY vi.ArticuloID`),
         pool.request()
           .input('sucursal', sql.Int, sucursal)
           .input('diasUltima', sql.Int, diasUltima)
           .query(`WITH VentasF AS (
-                    SELECT c.${corchetes(cVenta)} AS VentaID, c.${corchetes(cFecha)} AS FechaDoc
-                    FROM ${cat.cabeceraVenta.fqn} c
-                    WHERE ${wUltima.join(' AND ')}
+                    SELECT VentaID, FechaDocumento
+                    FROM ${V.cabeceraVista}
+                    WHERE SucursalFisicaID = @sucursal
+                      AND ISNULL(Anulado, 0) = 0
+                      AND FechaDocumento >= DATEADD(DAY, -@diasUltima, CAST(GETDATE() AS date))
                   )
-                  SELECT i.${corchetes(iArt)} AS ArticuloID,
-                         MAX(v.FechaDoc) AS ultimaVenta
+                  SELECT vi.ArticuloID, MAX(v.FechaDocumento) AS ultimaVenta
                   FROM VentasF v
-                  JOIN ${cat.itemsVenta.fqn} i ON i.${corchetes(iVenta)} = v.VentaID
-                  GROUP BY i.${corchetes(iArt)}`),
+                  JOIN ${V.Venta_Items_VIEW} vi ON vi.VentaID = v.VentaID
+                  GROUP BY vi.ArticuloID`),
       ]);
-      diag.ventas = { modo: 'join_cabecera', cabecera: cat.cabeceraVenta.fqn, items: cat.itemsVenta.fqn, filasVentana: rV.recordset.length };
-      for (const row of rV.recordset) ventanaMap.set(row.ArticuloID, row);
-      for (const row of rU.recordset) ultimaMap.set(row.ArticuloID, row.ultimaVenta);
-      return { ventanaMap, ultimaMap };
-    } catch (e) {
-      diag.ventas = { modo: 'join_cabecera', cabecera: cat.cabeceraVenta.fqn, error: e.message };
+      return { rsVentana, rsUltima };
+    } catch (errCabecera) {
+      // Si falla por nombres de columnas en cabeceraVista, cae al modo directo en Venta_Items_VIEW
+      console.warn('[rotacion] fallback a Venta_Items_VIEW:', errCabecera && errCabecera.message);
     }
   }
 
-  diag.ventas = diag.ventas || 'No se pudo armar consulta de ventas';
-  return { ventanaMap, ultimaMap };
+  // Intento 2: directo sobre Venta_Items_VIEW (cuando la vista de ítems ya trae fecha/sucursal o no existe cabecera separada)
+  const [rsVentana, rsUltima] = await Promise.all([
+    pool.request()
+      .input('sucursal', sql.Int, sucursal)
+      .input('dias', sql.Int, dias)
+      .query(`SELECT ArticuloID,
+                     SUM(Cantidad) AS unidades,
+                     COUNT(*) AS renglones,
+                     COUNT(DISTINCT VentaID) AS pedidos
+              FROM ${V.Venta_Items_VIEW}
+              WHERE (@sucursal IS NULL OR SucursalFisicaID = @sucursal)
+                AND ISNULL(Anulado, 0) = 0
+                AND FechaDocumento >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
+              GROUP BY ArticuloID`),
+    pool.request()
+      .input('sucursal', sql.Int, sucursal)
+      .input('diasUltima', sql.Int, diasUltima)
+      .query(`SELECT ArticuloID,
+                     MAX(FechaDocumento) AS ultimaVenta
+              FROM ${V.Venta_Items_VIEW}
+              WHERE (@sucursal IS NULL OR SucursalFisicaID = @sucursal)
+                AND ISNULL(Anulado, 0) = 0
+                AND FechaDocumento >= DATEADD(DAY, -@diasUltima, CAST(GETDATE() AS date))
+              GROUP BY ArticuloID`),
+  ]);
+
+  return { rsVentana, rsUltima };
 }
 
 function enviar(res, code, data) {
@@ -340,31 +205,40 @@ async function analizar(req, res) {
   const coberturaCompraDias = num(q.coberturaCompraDias, COB_COMPRA_DEFAULT, 1, 365);
 
   const pool = await getPool();
-  const cat = await inspeccionarCatalogo(pool);
-  const diag = {
-    catalogoCount: cat.catalogoCount,
-    vistasDetectadas: {
-      articulos: cat.articulos ? cat.articulos.vista : null,
-      proveedores: cat.proveedores ? cat.proveedores.vista : null,
-      itemsVenta: cat.itemsVenta ? cat.itemsVenta.vista : null,
-      cabeceraVenta: cat.cabeceraVenta ? cat.cabeceraVenta.vista : null,
-      stock: cat.stock ? cat.stock.vista : null,
-    },
-  };
+  const V = await resolverVistas(pool);
 
-  const [rsArt, stockMap, { ventanaMap, ultimaMap }] = await Promise.all([
-    obtenerArticulos(pool, cat, diag),
-    obtenerStock(pool, cat, SUCURSAL, ESTADO_STOCK, diag),
-    obtenerVentas(pool, cat, SUCURSAL, dias, ULTIMA_VENTA_DIAS, diag),
+  const [{ rsVentana, rsUltima }, rsStock, rsArt] = await Promise.all([
+    consultarVentasConFallback(pool, V, SUCURSAL, dias, ULTIMA_VENTA_DIAS),
+    pool.request()
+      .input('sucursal', sql.Int, SUCURSAL)
+      .input('estado', sql.Int, ESTADO_STOCK)
+      .query(`SELECT ArticuloID, SUM(Existencias) AS stock
+              FROM ${V.ArticulosExistenciasSucursalesSeccionesPorEstadoStock_VIEW}
+              WHERE SucursalFisicaID = @sucursal
+                AND EstadoStockID = @estado
+                AND Existencias <> 0
+              GROUP BY ArticuloID`),
+    pool.request()
+      .query(`SELECT a.ArticuloID, a.CodigoArticulo, a.NombreArticulo, a.ProveedorID,
+                     p.RazonSocialProveedor AS proveedor
+              FROM ${V.Articulos_VIEW} a
+              LEFT JOIN ${V.Proveedores_VIEW} p ON p.ProveedorID = a.ProveedorID
+              ORDER BY a.CodigoArticulo`),
   ]);
 
   const hoy = new Date();
   hoy.setHours(0, 0, 0, 0);
+  const ventana = new Map();
+  for (const r of rsVentana.recordset) ventana.set(r.ArticuloID, r);
+  const ultima = new Map();
+  for (const r of rsUltima.recordset) ultima.set(r.ArticuloID, r.ultimaVenta);
+  const stock = new Map();
+  for (const r of rsStock.recordset) stock.set(r.ArticuloID, Number(r.stock) || 0);
 
   const articulos = [];
-  for (const a of rsArt) {
-    const v = ventanaMap.get(a.ArticuloID);
-    const stockActual = stockMap.get(a.ArticuloID) || 0;
+  for (const a of rsArt.recordset) {
+    const v = ventana.get(a.ArticuloID);
+    const stockActual = stock.get(a.ArticuloID) || 0;
     if (!stockActual && !v) continue;
 
     const unidadesPeriodo = v ? Math.round(Number(v.unidades) || 0) : 0;
@@ -372,7 +246,7 @@ async function analizar(req, res) {
     const cantPedidosPeriodo = v ? Number(v.pedidos) || 0 : 0;
     const promedioDiario = Math.round((unidadesPeriodo / dias) * 100) / 100;
 
-    const ult = ultimaMap.get(a.ArticuloID) || null;
+    const ult = ultima.get(a.ArticuloID) || null;
     const ultimaVenta = ult ? new Date(ult).toISOString() : null;
     const diasSinVenta = ult ? Math.max(0, Math.floor((hoy - new Date(ult)) / 86400000)) : null;
 
@@ -422,7 +296,6 @@ async function analizar(req, res) {
     parametros: { dias, inactivoDias, coberturaMinimaDias, coberturaCompraDias, estadoStock: ESTADO_STOCK, ultimaVentaDias: ULTIMA_VENTA_DIAS },
     total: articulos.length,
     articulos,
-    debug: diag,
   });
 }
 
@@ -441,8 +314,9 @@ module.exports = async (req, res) => {
     getPool.promise = null;
     const esPlazo = err && err.message === '__PLAZO__';
     const motivo = esPlazo
-      ? `El análisis excedió ${Math.round(PLAZO_INTERNO_MS / 1000)} s y se cortó.`
+      ? `El análisis excedió ${Math.round(PLAZO_INTERNO_MS / 1000)} s y se cortó para no quedarse colgado. Probá una ventana más corta (?dias=30). Si sigue lento, conviene índices sobre Ventas (FechaDocumento, SucursalFisicaID) y Venta_Items (VentaID).`
       : 'Error consultando centum_bi: ' + String((err && (err.precedingErrors && err.precedingErrors[0] && err.precedingErrors[0].message)) || (err && err.message) || err || 'Error desconocido').slice(0, 300);
+    console.error('[rotacion] 500:', motivo);
     return enviar(res, 500, { ok: false, error: motivo });
   } finally {
     if (timer) clearTimeout(timer);
