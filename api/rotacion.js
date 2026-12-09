@@ -1,5 +1,5 @@
 /* ============================================================================
-   api/rotacion.js — v71.10 «Análisis y Reposición» (Logística Lustrol)
+   api/rotacion.js — v71.11 «Análisis y Reposición» (Logística Lustrol)
    Endpoint serverless para Vercel (Node.js): GET /api/rotacion
    ============================================================================ */
 const sql = require('mssql');
@@ -265,17 +265,29 @@ async function obtenerVentas(pool, cat, sucursal, dias, diasUltima, diag) {
 
       const [rV, rU] = await Promise.all([
         reqV.query(`WITH VentasF AS (
-                        SELECT c.${corchetes(cVenta)} AS VentaID
+                        SELECT c.${corchetes(cVenta)} AS VentaID,
+                               CAST(c.${corchetes(cFecha)} AS date) AS DiaVenta
                         FROM ${cat.cabeceraVenta.fqn} c
                         WHERE ${wVentana.join(' AND ')}
+                      ),
+                      Diario AS (
+                        SELECT i.${corchetes(iArt)} AS ArticuloID,
+                               v.DiaVenta,
+                               SUM(CAST(i.${corchetes(iCant)} AS float)) AS unidadesDia,
+                               COUNT(*) AS renglonesDia,
+                               COUNT(DISTINCT i.${corchetes(iVenta)}) AS pedidosDia
+                        FROM VentasF v
+                        JOIN ${cat.itemsVenta.fqn} i ON i.${corchetes(iVenta)} = v.VentaID
+                        GROUP BY i.${corchetes(iArt)}, v.DiaVenta
                       )
-                      SELECT i.${corchetes(iArt)} AS ArticuloID,
-                             SUM(CAST(i.${corchetes(iCant)} AS float)) AS unidades,
-                             COUNT(*) AS renglones,
-                             COUNT(DISTINCT i.${corchetes(iVenta)}) AS pedidos
-                      FROM VentasF v
-                      JOIN ${cat.itemsVenta.fqn} i ON i.${corchetes(iVenta)} = v.VentaID
-                      GROUP BY i.${corchetes(iArt)}`),
+                      SELECT ArticuloID,
+                             SUM(unidadesDia) AS unidades,
+                             SUM(renglonesDia) AS renglones,
+                             SUM(pedidosDia) AS pedidos,
+                             MAX(CASE WHEN unidadesDia > 0 THEN unidadesDia ELSE 0 END) AS picoDia,
+                             SUM(CASE WHEN unidadesDia > 0 THEN 1 ELSE 0 END) AS diasVenta
+                      FROM Diario
+                      GROUP BY ArticuloID`),
         reqU.query(`WITH VentasF AS (
                         SELECT c.${corchetes(cVenta)} AS VentaID, c.${corchetes(cFecha)} AS FechaDoc
                         FROM ${cat.cabeceraVenta.fqn} c
@@ -323,13 +335,24 @@ async function obtenerVentas(pool, cat, sucursal, dias, diasUltima, diag) {
     try {
       const rV = await pool.request()
         .input('dias', sql.Int, dias)
-        .query(`SELECT ${corchetes(iArt)} AS ArticuloID,
-                       SUM(CAST(${corchetes(iCant)} AS float)) AS unidades,
-                       COUNT(*) AS renglones,
-                       COUNT(DISTINCT ${corchetes(iVenta)}) AS pedidos
-                FROM ${cat.itemsVenta.fqn}
-                WHERE ${corchetes(iFecha)} >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
-                GROUP BY ${corchetes(iArt)}`);
+        .query(`WITH Diario AS (
+                  SELECT ${corchetes(iArt)} AS ArticuloID,
+                         CAST(${corchetes(iFecha)} AS date) AS DiaVenta,
+                         SUM(CAST(${corchetes(iCant)} AS float)) AS unidadesDia,
+                         COUNT(*) AS renglonesDia,
+                         COUNT(DISTINCT ${corchetes(iVenta)}) AS pedidosDia
+                  FROM ${cat.itemsVenta.fqn}
+                  WHERE ${corchetes(iFecha)} >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
+                  GROUP BY ${corchetes(iArt)}, CAST(${corchetes(iFecha)} AS date)
+                )
+                SELECT ArticuloID,
+                       SUM(unidadesDia) AS unidades,
+                       SUM(renglonesDia) AS renglones,
+                       SUM(pedidosDia) AS pedidos,
+                       MAX(CASE WHEN unidadesDia > 0 THEN unidadesDia ELSE 0 END) AS picoDia,
+                       SUM(CASE WHEN unidadesDia > 0 THEN 1 ELSE 0 END) AS diasVenta
+                FROM Diario
+                GROUP BY ArticuloID`);
       diag.ventas = { modo: 'itemsVenta_directo', vista: cat.itemsVenta.vista, filasVentana: rV.recordset.length };
       for (const row of rV.recordset) ventanaMap.set(row.ArticuloID, row);
       return { ventanaMap, ultimaMap };
@@ -340,6 +363,22 @@ async function obtenerVentas(pool, cat, sucursal, dias, diasUltima, diag) {
 
   diag.ventas = diag.ventas || 'No se pudo armar consulta de ventas';
   return { ventanaMap, ultimaMap };
+}
+
+function calcularPerfilDemanda(unidadesPeriodo, promedioDiario, picoDia, diasVenta, diasVentana) {
+  if (!unidadesPeriodo || unidadesPeriodo <= 0 || !diasVenta || diasVenta <= 0) {
+    return 'Sin ventas';
+  }
+  const freqRatio = diasVenta / Math.max(1, diasVentana);
+  const spikeRatio = promedioDiario > 0 ? (picoDia / promedioDiario) : 0;
+
+  if (spikeRatio >= 8 || (picoDia >= unidadesPeriodo * 0.45 && diasVenta <= 5)) {
+    return 'Picos fuertes';
+  }
+  if (freqRatio < 0.22 || spikeRatio >= 4) {
+    return 'Por lotes';
+  }
+  return 'Estable';
 }
 
 function enviar(res, code, data) {
@@ -399,7 +438,10 @@ async function analizar(req, res) {
     const unidadesPeriodo = v ? Math.round(Number(v.unidades) || 0) : 0;
     const cantVentasPeriodo = v ? Number(v.renglones) || 0 : 0;
     const cantPedidosPeriodo = v ? Number(v.pedidos) || 0 : 0;
+    const picoDia = v ? Math.round(Number(v.picoDia) || 0) : 0;
+    const diasVenta = v ? Number(v.diasVenta) || 0 : 0;
     const promedioDiario = Math.round((unidadesPeriodo / dias) * 100) / 100;
+    const perfilDemanda = calcularPerfilDemanda(unidadesPeriodo, promedioDiario, picoDia, diasVenta, dias);
 
     const ult = ultimaMap.get(a.ArticuloID) || null;
     const ultimaVenta = ult ? new Date(ult).toISOString() : null;
@@ -412,17 +454,24 @@ async function analizar(req, res) {
 
     let stockMinimoSugerido = 0;
     if (clasificacion !== 'SIN_MOVIMIENTO') {
-      stockMinimoSugerido = Math.max(cantVentasPeriodo > 0 ? 1 : 0, Math.ceil(promedioDiario * coberturaMinimaDias));
+      const baseMin = Math.ceil(promedioDiario * coberturaMinimaDias);
+      const minConPico = perfilDemanda === 'Picos fuertes' ? Math.max(baseMin, picoDia) : baseMin;
+      stockMinimoSugerido = Math.max(cantVentasPeriodo > 0 ? 1 : 0, minConPico);
     }
 
     const coberturaDiasActual = promedioDiario > 0 ? Math.floor(stockActual / promedioDiario) : null;
+    const stockMenorPico = picoDia > 0 && stockActual < picoDia;
 
     let cantidadSugeridaCompra = 0;
     if (clasificacion !== 'SIN_MOVIMIENTO' && promedioDiario > 0) {
-      cantidadSugeridaCompra = Math.max(0, Math.ceil(promedioDiario * coberturaCompraDias) - stockActual);
+      const objetivoBase = Math.ceil(promedioDiario * coberturaCompraDias);
+      const objetivoConPico = perfilDemanda === 'Picos fuertes'
+        ? Math.max(objetivoBase, picoDia + Math.ceil(promedioDiario * 15))
+        : objetivoBase;
+      cantidadSugeridaCompra = Math.max(0, objetivoConPico - stockActual);
     }
 
-    const enRiesgo = clasificacion === 'ALTA_ROTACION' && (stockActual <= 0 || (coberturaDiasActual !== null && coberturaDiasActual < 3));
+    const enRiesgo = (clasificacion === 'ALTA_ROTACION' && (stockActual <= 0 || (coberturaDiasActual !== null && coberturaDiasActual < 3))) || stockMenorPico;
 
     articulos.push({
       articuloId: a.ArticuloID,
@@ -432,6 +481,14 @@ async function analizar(req, res) {
       proveedor: a.proveedor || null,
       unidadesPeriodo, cantVentasPeriodo, cantPedidosPeriodo,
       promedioDiario, ultimaVenta, diasSinVenta,
+      picoDia,
+      pico_dia: picoDia,
+      diasVenta,
+      dias_venta: diasVenta,
+      diasVentana: dias,
+      perfilDemanda,
+      perfil_demanda: perfilDemanda,
+      stockMenorPico,
       clasificacion,
       stockActual,
       stockMinimoSugerido,
