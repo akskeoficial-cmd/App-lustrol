@@ -1,6 +1,7 @@
 const sql = require('mssql');
 
 const DB_VISTAS = 'centum_bi';
+const SUCURSAL = 6084;
 
 function getPool() {
   if (getPool.promise) return getPool.promise;
@@ -28,43 +29,54 @@ module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
 
   try {
+    const q = req.query || {};
+    const dias = Math.min(365, Math.max(1, parseInt(q.dias || '90', 10) || 90));
+    const sku = String(q.sku || '').trim();
+
     const pool = await getPool();
 
-    const rVistas = await pool.request().query(`
-      SELECT DISTINCT s.name AS esquema, v.name AS vista
-      FROM sys.views v
-      JOIN sys.schemas s ON s.schema_id = v.schema_id
-      JOIN sys.columns c ON c.object_id = v.object_id
-      WHERE (
-        v.name LIKE '%Venta%'
-        OR v.name LIKE '%Comprob%'
-        OR v.name LIKE '%Factur%'
-        OR v.name LIKE '%Remito%'
-        OR v.name LIKE '%Pedido%'
-      )
-      AND v.name NOT LIKE '%Atributo%'
-      AND v.name NOT LIKE '%Objetivo%'
-      AND v.name NOT LIKE '%Moneda%'
-      AND v.name NOT LIKE '%Autorizacion%'
-      AND v.name NOT LIKE '%Parametro%'
-      ORDER BY v.name
-    `);
+    const filtroSku = sku
+      ? `AND a.CodigoArticulo = @sku`
+      : '';
 
-    const muestras = {};
-    for (const row of rVistas.recordset) {
-      const fqn = `${corchetes(row.esquema)}.${corchetes(row.vista)}`;
-      try {
-        const r = await pool.request().query(`SELECT TOP 2 * FROM ${fqn}`);
-        muestras[row.vista] = r.recordset;
-      } catch (e) {
-        muestras[row.vista] = { error: e.message };
-      }
-    }
+    const reqSql = pool.request().input('dias', sql.Int, dias).input('sucursal', sql.Int, SUCURSAL);
+    if (sku) reqSql.input('sku', sql.VarChar, sku);
+
+    const r = await reqSql.query(`
+      WITH VentasFiltradas AS (
+        SELECT v.VentaID,
+               v.ClienteID,
+               CAST(v.FechaDocumento AS date) AS DiaVenta
+        FROM [centum_bi].[dbo].[Ventas_VIEW] v
+        WHERE v.FechaDocumento >= DATEADD(DAY, -@dias, CAST(GETDATE() AS date))
+          AND ISNULL(v.Anulado, 0) = 0
+          AND v.SucursalFisicaID = @sucursal
+      ),
+      PorClienteDia AS (
+        SELECT a.ArticuloID,
+               a.CodigoArticulo AS sku,
+               a.NombreArticulo AS nombre,
+               vf.DiaVenta,
+               vf.ClienteID,
+               ISNULL(cl.RazonSocialCliente, cl.CodigoCliente) AS cliente,
+               SUM(CAST(i.Cantidad AS float)) AS unidades
+        FROM VentasFiltradas vf
+        JOIN [centum_bi].[dbo].[Venta_Items_VIEW] i ON i.VentaID = vf.VentaID
+        JOIN [centum_bi].[dbo].[Articulos_VIEW] a ON a.ArticuloID = i.ArticuloID
+        LEFT JOIN [centum_bi].[dbo].[Clientes_VIEW] cl ON cl.ClienteID = vf.ClienteID
+        WHERE 1=1 ${filtroSku}
+        GROUP BY a.ArticuloID, a.CodigoArticulo, a.NombreArticulo, vf.DiaVenta, vf.ClienteID, cl.RazonSocialCliente, cl.CodigoCliente
+      )
+      SELECT TOP 30 sku, nombre, DiaVenta, ClienteID, cliente, unidades
+      FROM PorClienteDia
+      ORDER BY unidades DESC, DiaVenta DESC
+    `);
 
     return res.status(200).json({
       ok: true,
-      vistas: rVistas.recordset.map(x => x.vista),
-      muestras,
+      dias,
+      sku: sku || 'TODOS',
+      topVentasPorClienteYDia: r.recordset,
     });
   } catch (err) {
     getPool.promise = null;
