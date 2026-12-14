@@ -30,48 +30,40 @@ module.exports = async (req, res) => {
   try {
     const pool = await getPool();
 
-    const rCols = await pool.request().query(`
-      SELECT s.name AS esquema,
-             v.name AS vista,
-             c.name AS columna,
-             t.name AS tipo
+    const rVistas = await pool.request().query(`
+      SELECT DISTINCT s.name AS esquema, v.name AS vista
       FROM sys.views v
       JOIN sys.schemas s ON s.schema_id = v.schema_id
       JOIN sys.columns c ON c.object_id = v.object_id
-      JOIN sys.types t ON t.user_type_id = c.user_type_id
-      WHERE v.name LIKE '%Venta%'
-         OR v.name LIKE '%Comprob%'
-         OR v.name LIKE '%Factur%'
-         OR v.name LIKE '%Client%'
-      ORDER BY v.name, c.column_id
+      WHERE (
+        v.name LIKE '%Venta%'
+        OR v.name LIKE '%Comprob%'
+        OR v.name LIKE '%Factur%'
+        OR v.name LIKE '%Remito%'
+        OR v.name LIKE '%Pedido%'
+      )
+      AND v.name NOT LIKE '%Atributo%'
+      AND v.name NOT LIKE '%Objetivo%'
+      AND v.name NOT LIKE '%Moneda%'
+      AND v.name NOT LIKE '%Autorizacion%'
+      AND v.name NOT LIKE '%Parametro%'
+      ORDER BY v.name
     `);
 
-    const vistasMap = new Map();
-    for (const row of rCols.recordset) {
-      const key = `${row.esquema}.${row.vista}`;
-      if (!vistasMap.has(key)) {
-        vistasMap.set(key, { esquema: row.esquema, vista: row.vista, columnas: [] });
-      }
-      vistasMap.get(key).columnas.push({ columna: row.columna, tipo: row.tipo });
-    }
-
-    const vistas = Array.from(vistasMap.values());
     const muestras = {};
-
-    for (const item of vistas.slice(0, 6)) {
-      const fqn = `${corchetes(item.esquema)}.${corchetes(item.vista)}`;
+    for (const row of rVistas.recordset) {
+      const fqn = `${corchetes(row.esquema)}.${corchetes(row.vista)}`;
       try {
-        const rSample = await pool.request().query(`SELECT TOP 3 * FROM ${fqn}`);
-        muestras[item.vista] = rSample.recordset;
-      } catch (errSample) {
-        muestras[item.vista] = { error: errSample.message };
+        const r = await pool.request().query(`SELECT TOP 2 * FROM ${fqn}`);
+        muestras[row.vista] = r.recordset;
+      } catch (e) {
+        muestras[row.vista] = { error: e.message };
       }
     }
 
     return res.status(200).json({
       ok: true,
-      totalVistasEncontradas: vistas.length,
-      vistas,
+      vistas: rVistas.recordset.map(x => x.vista),
       muestras,
     });
   } catch (err) {
